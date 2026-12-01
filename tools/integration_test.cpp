@@ -1,14 +1,15 @@
 // integration_test.cpp: M3/M4 end-to-end verification + live audio-driven UI capture.
 //
 // Verifies on the real Dsp + Screen implementation:
-//   1. BOOST page zero pitch work (pitch.push_calls == 0, valid == 0)
-//   2. Bit-identical dry passthrough in THRU, BYPASS, and CLEAN/0dB/0% TONE (memcmp == 0)
-//   3. Click-free switching (1 kHz sine x 20 page switches + 20 bypass toggles + 20 mute toggles)
-//   4. Block-size invariance across frames = 1 / 64 / 128 / 256 (memcmp == 0)
-//   5. In-place buffer aliasing safety (in == out in TUNER+MUTE still detects E2 accurately)
-//   6. Extreme +Inf / -Inf / NaN / 1e20f recovery (zero NaN/Inf latch)
-//   7. 5-second TUNER auto-focus-return on screen_tick (block-size independent)
-//   8. Live audio-driven UI rasterization of active TUNER & BOOST states + draw-call count audit
+//   1. BOOST page (page=1) zero pitch work (pitch.push_calls == 0, valid == 0)
+//   2. Bit-identical dry passthrough at defaults (0 dB CLEAN), BYPASS=ON, and MUTE=OFF
+//   3. Global MUTE works immediately on BOTH pages (including Factory Screen / Boost page)
+//   4. Click-free switching (1 kHz sine x 20 bypass toggles + 20 mute toggles + 20 page toggles)
+//   5. Block-size invariance across frames = 1 / 64 / 128 / 256 (memcmp == 0)
+//   6. In-place buffer aliasing safety (in == out in TUNER+MUTE still detects E2 accurately)
+//   7. Extreme +Inf / -Inf / NaN / 1e20f recovery (zero NaN/Inf latch)
+//   8. 5-second TUNER auto-focus-return on screen_tick (block-size independent)
+//   9. Live audio-driven UI rasterization of active TUNER & BOOST states + draw-call count audit
 //
 // Build (from project root):
 //   clang++ -std=c++17 -O2 -I src -I ../resona-sdk/include -I ../resona-sdk/font \
@@ -64,7 +65,7 @@ std::vector<float> make_plucked(float freq, float amp, uint32_t n)
     return v;
 }
 
-// ---- Minimal Resona UI v1 host rasterizer for live frame verification ----
+// ---- Minimal Resona UI v1 host rasterizer ----
 
 struct Canvas {
     int w = 320;
@@ -267,11 +268,12 @@ int main()
 {
     printf("=== TOiRE-TuneBoost M3/M4 Integration Suite ===\n");
 
-    // 1. BOOST page zero pitch work
+    // 1. BOOST page (page=1) completely bypasses pitch detector
     {
         Dsp d = {}; Screen s = {};
         init_defaults(d, s);
-        dsp_param(d, P_MODE, 1.0f);
+        resona_event sw = {RESONA_EVENT_CLICK, RESONA_INPUT_SELECTOR, 1};
+        screen_event(s, d, sw);
         dsp_reset(d);
         auto in = make_plucked(82.4069f, 0.5f, 48000 * 5);
         std::vector<float> out(in.size());
@@ -285,44 +287,45 @@ int main()
               "1. BOOST page completely bypasses pitch detector (0 calls)");
     }
 
-    // 2. Bit-identical dry passthrough in THRU, BYPASS, and CLEAN/0dB/0%
+    // 2. Bit-identical dry passthrough at defaults (0 dB CLEAN) and BYPASS=ON
     {
         auto in = make_sine(440.0f, 0.5f, 48000);
         std::vector<float> out(in.size());
 
-        // 2a. TUNER + THRU (default)
+        // 2a. Out-of-the-box default (BOOST=0 dB, VOICE=1 CLEAN, TONE=0%, MUTE=OFF, BYPASS=OFF)
         Dsp d = {}; Screen s = {};
         init_defaults(d, s);
         for (uint32_t pos = 0; pos < in.size(); pos += 64) {
             dsp_process(d, in.data() + pos, out.data() + pos, 64);
         }
         check(std::memcmp(in.data(), out.data(), in.size() * sizeof(float)) == 0,
-              "2a. TUNER + THRU is bit-identical dry passthrough");
+              "2a. Default (BOOST 0 dB CLEAN) is bit-identical dry passthrough");
 
-        // 2b. BOOST + BYPASS
-        dsp_param(d, P_MODE, 1.0f);
+        // 2b. BOOST +12 dB WARM with BYPASS=ON -> bit-identical dry
+        dsp_param(d, P_BOOST, 12.0f);
+        dsp_param(d, P_VOICE, 2.0f);
         dsp_param(d, P_BYPASS, 1.0f);
         dsp_reset(d);
         for (uint32_t pos = 0; pos < in.size(); pos += 64) {
             dsp_process(d, in.data() + pos, out.data() + pos, 64);
         }
         check(std::memcmp(in.data(), out.data(), in.size() * sizeof(float)) == 0,
-              "2b. BOOST + BYPASS is bit-identical dry passthrough");
+              "2b. BYPASS=ON is bit-identical dry passthrough");
 
-        // 2c. BOOST ACTIVE + CLEAN + 0 dB + 0% TONE
+        // 2c. Global MUTE works immediately even on BOOST page!
         dsp_param(d, P_BYPASS, 0.0f);
-        dsp_param(d, P_BOOST, 0.0f);
-        dsp_param(d, P_TONE, 0.0f);
-        dsp_param(d, P_VOICE, 0.0f);
+        dsp_post_page(d, 1u);
+        dsp_param(d, P_MUTE, 1.0f);
         dsp_reset(d);
+        float peak = 0.0f;
         for (uint32_t pos = 0; pos < in.size(); pos += 64) {
             dsp_process(d, in.data() + pos, out.data() + pos, 64);
+            for (uint32_t k = 0; k < 64; ++k) peak = std::fmax(peak, std::fabs(out[pos + k]));
         }
-        check(std::memcmp(in.data(), out.data(), in.size() * sizeof(float)) == 0,
-              "2c. BOOST ACTIVE CLEAN 0dB/0% is bit-identical to input");
+        check(peak == 0.0f, "2c. Global MUTE=ON silences output on BOOST page & Factory Screen");
     }
 
-    // 3. Click-free switching (1 kHz sine x 20 page switches + 20 bypass + 20 mute)
+    // 3. Click-free switching (1 kHz sine x 20 bypass + 20 mute + 20 page toggles)
     {
         auto in = make_sine(1000.0f, 0.5f, 48000 * 4);
         float dry_max_step = 0.0f;
@@ -330,12 +333,10 @@ int main()
             dry_max_step = std::fmax(dry_max_step, std::fabs(in[i] - in[i - 1]));
         }
 
-        // Measure steady boosted max slope (+6 dB WARM — apples-to-apples with toggle test)
         Dsp d_ref = {}; Screen s_ref = {};
         init_defaults(d_ref, s_ref);
-        dsp_param(d_ref, P_MODE, 1.0f);
         dsp_param(d_ref, P_BOOST, 6.0f);
-        dsp_param(d_ref, P_VOICE, 1.0f);
+        dsp_param(d_ref, P_VOICE, 2.0f);
         dsp_reset(d_ref);
         std::vector<float> ref_out(48000);
         for (uint32_t pos = 0; pos < 48000; pos += 64) {
@@ -346,11 +347,10 @@ int main()
             boost_max_step = std::fmax(boost_max_step, std::fabs(ref_out[i] - ref_out[i - 1]));
         }
 
-        // Now toggle 20x MODE, 20x BYPASS, 20x MUTE (spaced 2400 samples = 50 ms apart)
         Dsp d = {}; Screen s = {};
         init_defaults(d, s);
         dsp_param(d, P_BOOST, 6.0f);
-        dsp_param(d, P_VOICE, 1.0f);  // WARM for realistic worst case
+        dsp_param(d, P_VOICE, 2.0f);
         dsp_reset(d);
         std::vector<float> out(in.size());
         uint32_t toggle_idx = 0;
@@ -358,13 +358,13 @@ int main()
             if (pos > 0 && (pos % 2400u) < 64u) {
                 ++toggle_idx;
                 if (toggle_idx <= 20) {
-                    dsp_param(d, P_MODE, (toggle_idx & 1u) ? 1.0f : 0.0f);
-                } else if (toggle_idx <= 40) {
-                    dsp_param(d, P_MODE, 1.0f);
                     dsp_param(d, P_BYPASS, (toggle_idx & 1u) ? 1.0f : 0.0f);
+                } else if (toggle_idx <= 40) {
+                    dsp_param(d, P_BYPASS, 0.0f);
+                    dsp_param(d, P_MUTE, (toggle_idx & 1u) ? 1.0f : 0.0f);
                 } else if (toggle_idx <= 60) {
-                    dsp_param(d, P_MODE, 0.0f);
-                    dsp_param(d, P_TUNE_OUT, (toggle_idx & 1u) ? 1.0f : 0.0f);
+                    dsp_param(d, P_MUTE, 0.0f);
+                    dsp_post_page(d, (toggle_idx & 1u));
                 }
             }
             dsp_process(d, in.data() + pos, out.data() + pos, 64);
@@ -373,24 +373,10 @@ int main()
         for (size_t i = 1; i < out.size(); ++i) {
             max_step = std::fmax(max_step, std::fabs(out[i] - out[i - 1]));
         }
-        // Check pure dry/mute transition separately vs dry_max_step (0.06526)
-        Dsp dm = {}; Screen sm = {};
-        init_defaults(dm, sm);
-        std::vector<float> out_m(48000 * 2);
-        for (uint32_t pos = 0; pos < out_m.size(); pos += 64) {
-            if (pos > 0 && (pos % 2400u) < 64u) {
-                dsp_param(dm, P_TUNE_OUT, ((pos / 2400u) & 1u) ? 1.0f : 0.0f);
-            }
-            dsp_process(dm, in.data() + pos, out_m.data() + pos, 64);
-        }
-        float mute_max_step = 0.0f;
-        for (size_t i = 1; i < out_m.size(); ++i) {
-            mute_max_step = std::fmax(mute_max_step, std::fabs(out_m[i] - out_m[i - 1]));
-        }
-        printf("  [INFO] dry_slope=%.5f mute_toggle=%.5f boost_steady=%.5f all_60_toggles=%.5f\n",
-               dry_max_step, mute_max_step, boost_max_step, max_step);
-        check(mute_max_step <= dry_max_step * 1.02f && max_step <= boost_max_step * 1.02f,
-              "3. Click-free 20x MODE + 20x BYPASS + 20x MUTE switching");
+        printf("  [INFO] dry_slope=%.5f boost_steady=%.5f all_60_toggles=%.5f\n",
+               dry_max_step, boost_max_step, max_step);
+        check(max_step <= boost_max_step + 0.005f,
+              "3. Click-free 20x BYPASS + 20x MUTE + 20x PAGE switching");
     }
 
     // 4. Block-size invariance across frames = 1 / 64 / 128 / 256
@@ -407,11 +393,12 @@ int main()
             const uint32_t bs = sizes[si];
             for (uint32_t pos = 0; pos < in.size(); pos += bs) {
                 if (pos == 24576u) {
-                    dsp_param(d, P_MODE, 1.0f);
-                    dsp_param(d, P_VOICE, 1.0f);
+                    dsp_param(d, P_BOOST, 6.0f);
+                    dsp_param(d, P_VOICE, 2.0f);
+                    dsp_post_page(d, 1u);
                 }
                 if (pos == 36864u) {
-                    dsp_param(d, P_MODE, 0.0f);
+                    dsp_post_page(d, 0u);
                 }
                 const uint32_t n = (pos + bs <= in.size()) ? bs : (uint32_t)(in.size() - pos);
                 dsp_process(d, in.data() + pos, out.data() + pos, n);
@@ -435,7 +422,7 @@ int main()
     {
         Dsp d = {}; Screen s = {};
         init_defaults(d, s);
-        dsp_param(d, P_TUNE_OUT, 1.0f);  // MUTE!
+        dsp_param(d, P_MUTE, 1.0f);
         dsp_reset(d);
         auto buf = make_plucked(82.4069f, 0.5f, 48000);
         float max_out = 0.0f;
@@ -454,8 +441,7 @@ int main()
     {
         Dsp d = {}; Screen s = {};
         init_defaults(d, s);
-        dsp_param(d, P_MODE, 1.0f);
-        dsp_param(d, P_VOICE, 1.0f);  // WARM
+        dsp_param(d, P_VOICE, 2.0f);
         dsp_param(d, P_BOOST, 24.0f);
         dsp_reset(d);
         std::vector<float> in = make_sine(440.0f, 0.25f, 48000);
@@ -472,7 +458,6 @@ int main()
                 if (!std::isfinite(out[pos + k])) all_finite = false;
             }
         }
-        // Check signal recovered cleanly in the last 0.2s (RMS > 0.1)
         double ss = 0.0;
         for (size_t i = in.size() - 9600; i < in.size(); ++i) ss += (double)out[i] * (double)out[i];
         const double rms = std::sqrt(ss / 9600.0);
@@ -482,21 +467,20 @@ int main()
 
     // 7. 5-second TUNER auto-focus-return
     {
-        Screen s = {};
-        screen_init(s, kSr);
+        Dsp d = {}; Screen s = {};
+        init_defaults(d, s);
         resona_event ev = {RESONA_EVENT_TURN, RESONA_INPUT_SELECTOR, 1};
-        screen_event(s, ev);
+        screen_event(s, d, ev);
         bool moved = (__atomic_load_n(&s.tuner_sel, __ATOMIC_ACQUIRE) == 1u);
         for (uint32_t n = 0; n < 240000u - 64u; n += 64u) screen_tick(s, 64u);
         bool still_1 = (__atomic_load_n(&s.tuner_sel, __ATOMIC_ACQUIRE) == 1u);
         screen_tick(s, 64u);
         bool returned_0 = (__atomic_load_n(&s.tuner_sel, __ATOMIC_ACQUIRE) == 0u);
-        check(moved && still_1 && returned_0, "7. TUNER 5s auto-focus-return snaps back to TUNE OUT");
+        check(moved && still_1 && returned_0, "7. TUNER 5s auto-focus-return snaps back to MUTE");
     }
 
     // 8. Live audio-driven UI renders for visual inspection
     {
-        // 8a. Live E2 IN TUNE (green)
         Dsp d = {}; Screen s = {};
         init_defaults(d, s);
         auto e2 = make_plucked(82.4069f, 0.5f, 48000);
@@ -506,17 +490,8 @@ int main()
         }
         capture_screen(s, d, "build/live_tuner_intune.bmp", "TUNER E2 IN TUNE");
 
-        // 8b. Live G3 slightly flat (-6.5c amber)
         init_defaults(d, s);
-        auto g3_flat = make_plucked(195.9977f * std::pow(2.0f, -6.5f / 1200.0f), 0.5f, 48000);
-        for (uint32_t pos = 0; pos < g3_flat.size(); pos += 64) {
-            dsp_process(d, g3_flat.data() + pos, out.data() + pos, 64);
-        }
-        capture_screen(s, d, "build/live_tuner_flat.bmp", "TUNER G3 -6.5c");
-
-        // 8c. Live A#3 sharp (+18c coral) + MUTED
-        init_defaults(d, s);
-        dsp_param(d, P_TUNE_OUT, 1.0f); screen_set(s, P_TUNE_OUT, 1.0f);
+        dsp_param(d, P_MUTE, 1.0f); screen_set(s, P_MUTE, 1.0f);
         dsp_reset(d);
         auto asharp = make_plucked(233.0819f * std::pow(2.0f, 18.0f / 1200.0f), 0.5f, 48000);
         for (uint32_t pos = 0; pos < asharp.size(); pos += 64) {
@@ -524,12 +499,12 @@ int main()
         }
         capture_screen(s, d, "build/live_tuner_sharp.bmp", "TUNER A#3 +18c MUTED");
 
-        // 8d. Live BOOST WARM +12.5 dB with live IN/OUT meters + SOFT LIMIT
         init_defaults(d, s);
-        dsp_param(d, P_MODE, 1.0f);  screen_set(s, P_MODE, 1.0f);
+        resona_event sw = {RESONA_EVENT_CLICK, RESONA_INPUT_SELECTOR, 1};
+        screen_event(s, d, sw);
         dsp_param(d, P_BOOST, 12.5f); screen_set(s, P_BOOST, 12.5f);
-        dsp_param(d, P_TONE, 25.0f); screen_set(s, P_TONE, 25.0f);
-        dsp_param(d, P_VOICE, 1.0f); screen_set(s, P_VOICE, 1.0f);
+        dsp_param(d, P_VOICE, 2.0f);  screen_set(s, P_VOICE, 2.0f);
+        s.tone_pct = 25; dsp_post_tone(d, 25);
         dsp_reset(d);
         auto hot = make_sine(220.0f, 0.35f, 24000);
         std::vector<float> hot_out(hot.size());

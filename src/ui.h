@@ -14,14 +14,17 @@
 struct Screen {
     float values[P_COUNT];
 
+    // Local UI-only states (not exposed on the Factory Preset Screen)
+    uint32_t page;          // 0 = TUNER (default), 1 = BOOST
+    uint32_t page_atomic;   // atomic mirror for audio-thread screen_tick()
+    int32_t drop_semi;      // -4..0 semitones (default 0)
+    int32_t tone_pct;       // -100..+100 % in 5% steps (default 0)
+
     // Per-page focused slot index:
-    //   Page 0 (TUNER): 0=TUNE OUT, 1=A4, 2=DROP
+    //   Page 0 (TUNER): 0=MUTE, 1=A4, 2=DROP
     //   Page 1 (BOOST): 0=BOOST, 1=TONE, 2=VOICE, 3=BYPASS
     uint32_t tuner_sel;
     uint32_t boost_sel;
-
-    // Atomic mirror of P_MODE for audio-thread screen_tick()
-    uint32_t mode_atomic;
 
     // 5-second auto-focus-return on TUNER page (sample-clock accurate)
     uint32_t tuner_idle_samples;
@@ -33,7 +36,7 @@ void screen_reset(Screen &s);
 void screen_set(Screen &s, uint32_t index, float value);
 void screen_tick(Screen &s, uint32_t frames);
 void screen_draw(const Screen &s, const Dsp &dsp, const resona_ui *ui);
-int screen_event(Screen &s, const resona_event &e);
+int screen_event(Screen &s, Dsp &dsp, const resona_event &e);
 float screen_value(const Screen &s, uint32_t index);
 
 #endif

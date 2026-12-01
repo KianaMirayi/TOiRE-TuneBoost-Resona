@@ -49,12 +49,14 @@ constexpr uint32_t kFineCount = 2u * kFineHalf + 1u;
 constexpr uint32_t kFineMin   = 512u;
 constexpr uint32_t kFineMax   = 3072u;
 constexpr uint32_t kHann      = 512u;    // window table, resampled by a 16.16 step
-constexpr float    kThresh    = 0.20f;
-constexpr float    kGateDb    = -70.0f;   // internal scale: about -44 dBFS at the input
-constexpr float    kMinClarity = 0.35f;  // rejects noise that still passes the level gate
-constexpr float    kHoldSec   = 0.5f;
-constexpr float    kEaseSec   = 0.07f;
-constexpr float    kLockCents = 2.5f;
+constexpr float    kThresh       = 0.20f;
+constexpr float    kGateOpenDb   = -52.0f;  // wake-up RMS threshold (dBFS) from idle/hold
+constexpr float    kGateHoldDb   = -62.0f;  // sustain RMS threshold (dBFS) while tracking
+constexpr float    kWakeClarity  = 0.65f;   // stricter clarity to wake from idle
+constexpr float    kMinClarity   = 0.45f;   // clarity floor while actively tracking
+constexpr float    kHoldSec      = 0.5f;
+constexpr float    kEaseSec      = 0.07f;
+constexpr float    kLockCents    = 2.5f;
 
 enum : uint32_t { PH_IDLE = 0u, PH_LAG = 1u, PH_GUARD = 2u, PH_FCORR = 3u, PH_ROUND = 4u };
 
@@ -73,6 +75,34 @@ struct Biquad {
         b0 = (1.0f - cw) * 0.5f * inv;
         b1 = (1.0f - cw) * inv;
         b2 = b0;
+        a1 = -2.0f * cw * inv;
+        a2 = (1.0f - alpha) * inv;
+    }
+
+    void set_highpass(float fc, float fs, float q)
+    {
+        const float w0 = 2.0f * RESONA_PI * fc / fs;
+        const float cw = resona_cosf(w0);
+        const float sw = resona_sinf(w0);
+        const float alpha = sw / (2.0f * q);
+        const float inv = 1.0f / (1.0f + alpha);
+        b0 = (1.0f + cw) * 0.5f * inv;
+        b1 = -(1.0f + cw) * inv;
+        b2 = b0;
+        a1 = -2.0f * cw * inv;
+        a2 = (1.0f - alpha) * inv;
+    }
+
+    void set_notch(float fc, float fs, float q)
+    {
+        const float w0 = 2.0f * RESONA_PI * fc / fs;
+        const float cw = resona_cosf(w0);
+        const float sw = resona_sinf(w0);
+        const float alpha = sw / (2.0f * q);
+        const float inv = 1.0f / (1.0f + alpha);
+        b0 = inv;
+        b1 = -2.0f * cw * inv;
+        b2 = inv;
         a1 = -2.0f * cw * inv;
         a2 = (1.0f - alpha) * inv;
     }
@@ -128,6 +158,8 @@ struct PitchDetector {
 
     float fs_, fs_quarter_;
     pdet::Biquad bq_a1, bq_a2, bq_b1, bq_b2;
+    // 6 kHz sidechain conditioning: 20 Hz DC/rumble HPF + narrow 50 Hz / 100 Hz mains-hum notches
+    pdet::Biquad bq_hp6, bq_n50, bq_n100;
     uint32_t div4_, div2_, hop_count_, dec_valid_;
 
     float ring48[pdet::kRing48];
@@ -176,6 +208,12 @@ inline void PitchDetector::init(float sample_rate)
     bq_b1.set_lowpass(1400.0f, fs_quarter_, q_lo);
     bq_b2.set_lowpass(1400.0f, fs_quarter_, q_hi);
 
+    // 6 kHz sidechain conditioning: 64x better float32 precision than 48 kHz and 1/8 CPU
+    const float fs_sixth = fs_ * 0.125f;
+    bq_hp6.set_highpass(20.0f, fs_sixth, 0.70710678f);
+    bq_n50.set_notch(50.0f, fs_sixth, 20.0f);
+    bq_n100.set_notch(100.0f, fs_sixth, 25.0f);
+
     for (uint32_t j = 0u; j < (uint32_t)pdet::kHann; ++j) {
         hann[j] = 0.5f * (1.0f - resona_cosf(2.0f * RESONA_PI * (float)j / (float)(pdet::kHann - 1u)));
     }
@@ -200,6 +238,7 @@ inline void PitchDetector::reset()
     div4_ = 0u; div2_ = 0u; hop_count_ = 0u; dec_valid_ = 0u;
     ring48_pos_ = 0u; ring6_pos_ = 0u;
     bq_a1.clear(); bq_a2.clear(); bq_b1.clear(); bq_b2.clear();
+    bq_hp6.clear(); bq_n50.clear(); bq_n100.clear();
     snap_e0_ = 0.0f; snap_pos_ = 0u; snap_age_ = 0u;
     phase_ = pdet::PH_IDLE; lag_ = 0u; j_ = 0u; r_ = 0.0f;
     e_shift_ = 0.0f; cm_sum_ = 0.0f; cm_n_ = 0u;
@@ -235,7 +274,10 @@ inline void PitchDetector::hop()
     const float ms = e0 / (float)pdet::kWin;
     const float db = ms > 1.0e-12f ? 3.01029996f * resona_log2f(ms) : -120.0f;
     reading_.level_db = db;
-    if (!(db > pdet::kGateDb)) {
+    // Schmitt-trigger hysteresis gate: higher bar to wake from idle/hold, lower bar while tracking
+    const bool tracking = (reading_.valid != 0u) && (reading_.holding == 0u);
+    const float gate_db = tracking ? pdet::kGateHoldDb : pdet::kGateOpenDb;
+    if (!(db > gate_db)) {
         bad_frame();
         return;
     }
@@ -285,7 +327,9 @@ inline void PitchDetector::pick()
     dl = pdet::clampf(dl, -0.5f, 0.5f);
 
     reading_.clarity = pdet::clampf(1.0f - bestv, 0.0f, 1.0f);
-    if (reading_.clarity < pdet::kMinClarity) {
+    const bool tracking = (reading_.valid != 0u) && (reading_.holding == 0u);
+    const float min_cl = tracking ? pdet::kMinClarity : pdet::kWakeClarity;
+    if (reading_.clarity < min_cl) {
         bad_frame();
         phase_ = pdet::PH_IDLE;
         return;
@@ -546,7 +590,8 @@ inline void PitchDetector::push(const float *in, uint32_t frames)
             const float yb = bq_b1.run(bq_b2.run(ya));
             if (++div2_ >= 2u) {
                 div2_ = 0u;
-                ring6[ring6_pos_] = yb;
+                const float yc = bq_n100.run(bq_n50.run(bq_hp6.run(yb)));
+                ring6[ring6_pos_] = yc;
                 ++ring6_pos_;
                 if (ring6_pos_ >= (uint32_t)pdet::kRing6) { ring6_pos_ = 0u; }
                 if (dec_valid_ < (uint32_t)pdet::kSnap) { ++dec_valid_; }

@@ -69,7 +69,7 @@ void ui_draw(void *s, const resona_ui *ui)
 void on_event(void *s, const resona_event *e)
 {
     State *st = static_cast<State *>(s);
-    const int changed = screen_event(st->screen, *e);
+    const int changed = screen_event(st->screen, st->dsp, *e);
     if (changed >= 0 && changed < (int)P_COUNT) {
         resona_parameter_publish(&st->changes, (uint32_t)changed,
                                  screen_value(st->screen, (uint32_t)changed));
@@ -87,7 +87,7 @@ const resona_module kModule = {
     sizeof(resona_module),
     "com.livtra.toire-tuneboost",
     "TOiRE-TuneBoost",
-    "1.0.0",
+    "1.0.1",
     RESONA_LAYOUT_MONO,
     RESONA_RATE_48000,
     sizeof(State),

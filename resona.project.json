@@ -1,7 +1,7 @@
 {
   "name": "TOiRE-TuneBoost",
   "id": "com.livtra.toire-tuneboost",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "api": 1,
   "description": "Precision chromatic tuner and musical multi-voice clean boost for the Resona Box.",
   "sources": [

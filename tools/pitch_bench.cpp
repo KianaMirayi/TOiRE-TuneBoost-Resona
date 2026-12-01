@@ -299,5 +299,30 @@ int main() {
         }
     }
 
+    std::printf("\n-- 50 Hz / 100 Hz mains hum rejection & G1(49Hz)/G2(98Hz) preservation --\n");
+    {
+        for (double db : {-20.0, -30.0, -40.0, -50.0}) {
+            const size_t n = (size_t)(1.4 * kRate);
+            std::vector<float> sig(n, 0.0f);
+            const double g = std::pow(10.0, db / 20.0);
+            for (size_t i = 0; i < n; ++i) {
+                const double t = (double)i / kRate;
+                sig[i] = (float)(g * (std::sin(2.0 * kPi * 50.0 * t)
+                                      + 0.4 * std::sin(2.0 * kPi * 100.0 * t + 0.3)));
+            }
+            const Result r = run(sig, 64, false);
+            std::printf("%6.1f dBFS 50+100Hz hum: valid %s  level %7.1f dB  f %8.2f\n",
+                        db, r.f_mean > 1.0 ? "yes" : "no ", r.last_level, r.f_mean);
+        }
+        for (double f : {49.00, 98.00}) {
+            Case c{f, 0.0, 12, 1.0, true, "G"};
+            const std::vector<float> sig = render(c, 1.4);
+            const Result r = run(sig, 64, false);
+            std::printf("Plucked %5.2f Hz (near hum): valid %s  measured %7.2f  err %6.2f c\n",
+                        f, r.f_mean > 1.0 ? "yes" : "no ", r.f_mean,
+                        r.f_mean > 1.0 ? cents_between(r.f_mean, f) : 0.0);
+        }
+    }
+
     return 0;
 }
